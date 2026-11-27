@@ -80,8 +80,9 @@
 <h2 id="SYNOPSIS">SYNOPSIS</h2>
 
 <p><code>age</code> [<code>--encrypt</code>] (<code>-r</code> <var>RECIPIENT</var> | <code>-R</code> <var>PATH</var>)... [<code>--armor</code>] [<code>-o</code> <var>OUTPUT</var>] [<var>INPUT</var>]<br>
-<code>age</code> [<code>--encrypt</code>] <code>--passphrase</code> [<code>--armor</code>] [<code>-o</code> <var>OUTPUT</var>] [<var>INPUT</var>]<br>
-<code>age</code> <code>--decrypt</code> [<code>-i</code> <var>PATH</var> | <code>-j</code> <var>PLUGIN</var>]... [<code>-o</code> <var>OUTPUT</var>] [<var>INPUT</var>]<br></p>
+<code>age</code> [<code>--encrypt</code>] (<code>--passphrase</code> | <code>-P</code> <var>PATH</var>) [<code>--armor</code>] [<code>-o</code> <var>OUTPUT</var>] [<var>INPUT</var>]<br>
+<code>age</code> <code>--decrypt</code> [<code>-i</code> <var>PATH</var> | <code>-j</code> <var>PLUGIN</var>]... [<code>-o</code> <var>OUTPUT</var>] [<var>INPUT</var>]<br>
+<code>age</code> <code>--decrypt</code> <code>-P</code> <var>PATH</var> [<code>-o</code> <var>OUTPUT</var>] [<var>INPUT</var>]<br></p>
 
 <h2 id="DESCRIPTION">DESCRIPTION</h2>
 
@@ -90,12 +91,15 @@ optional and defaults to standard input. Only a single <var>INPUT</var> file may
 specified. If <code>-o</code> is not specified, <var>OUTPUT</var> defaults to standard output.</p>
 
 <p>If <code>-p</code>/<code>--passphrase</code> is specified, the file is encrypted with a passphrase
-requested interactively. Otherwise, it's encrypted to one or more
+requested interactively. If <code>-P</code>/<code>--passphrase-file</code> is specified instead, the
+passphrase is read from the file at <var>PATH</var>. Otherwise, it's encrypted to one or more
 <a href="#RECIPIENTS-AND-IDENTITIES" title="RECIPIENTS AND IDENTITIES" data-bare-link="true">RECIPIENTS</a> specified with <code>-r</code>/<code>--recipient</code> or
 <code>-R</code>/<code>--recipients-file</code>. Every recipient can decrypt the file.</p>
 
 <p>In <code>-d</code>/<code>--decrypt</code> mode, passphrase-encrypted files are detected automatically
-and the passphrase is requested interactively. Otherwise, one or more
+and the passphrase is requested interactively, unless
+<code>-P</code>/<code>--passphrase-file</code> is specified, in which case it is read from the file at
+<var>PATH</var>. Otherwise, one or more
 <a href="#RECIPIENTS-AND-IDENTITIES" title="RECIPIENTS AND IDENTITIES" data-bare-link="true">IDENTITIES</a> specified with <code>-i</code>/<code>--identity</code> are
 used to decrypt the file.</p>
 
@@ -152,6 +156,33 @@ overhead per recipient, plus 16 bytes every 64KiB of plaintext.</p>
 </dt>
 <dd>  Encrypt with a passphrase, requested interactively from the terminal.
   <code>age</code> will offer to auto-generate a secure passphrase.
+
+    <p>This option can't be used with other recipient flags. It can be combined
+  with <code>-P</code>/<code>--passphrase-file</code> to read the passphrase from a file instead of
+  the terminal.</p>
+</dd>
+<dt>
+<code>-P</code>, <code>--passphrase-file</code>=<var>PATH</var>
+</dt>
+<dd>  Use a passphrase read from the file at <var>PATH</var> instead of requesting it
+  interactively. This works both for encrypting with <code>-p</code>/<code>--passphrase</code> (with
+  <code>-P</code> used in its place) and for decrypting passphrase-encrypted files,
+  making both usable non-interactively.
+
+    <p>The whole contents of the file are a single passphrase. A single trailing
+  line terminator, a line feed optionally preceded by a carriage return, is
+  not part of the passphrase and is removed, while all other whitespace,
+  including trailing spaces and tabs and embedded line breaks, is significant
+  and preserved exactly. An empty file, a file that is too long, or one whose
+  passphrase is empty after removing the line terminator is rejected before
+  any output is produced.</p>
+
+    <p>If <var>PATH</var> is <code>-</code>, the passphrase is read from standard input, which can't
+  then be used for <var>INPUT</var> or for a recipients or identities file.</p>
+
+    <p>The passphrase is never printed, and is not included in error messages. Note
+  that a passphrase stored in a file offers weaker protection than a native
+  key: prefer <code>-i</code>/<code>--identity</code> with a key file for automated use.</p>
 
     <p>This option can't be used with other recipient flags.</p>
 </dd>
@@ -236,6 +267,16 @@ overhead per recipient, plus 16 bytes every 64KiB of plaintext.</p>
   provided, and the first one matching one of the file's recipients is used.
   Unused identities are ignored, but it is an error if the <var>INPUT</var> file is
   passphrase-encrypted and <code>-i</code>/<code>--identity</code> is specified.</p>
+</dd>
+<dt>
+<code>-P</code>, <code>--passphrase-file</code>=<var>PATH</var>
+</dt>
+<dd>  Use a passphrase read from the file at <var>PATH</var> to decrypt a
+  passphrase-encrypted file, instead of requesting it interactively.
+
+    <p>See the description of <code>-P</code>/<code>--passphrase-file</code> in the
+  <a href="#Encryption-options" title="Encryption options" data-bare-link="true">Encryption options</a> section for the format and restrictions of <var>PATH</var>.
+  This option can't be used with <code>-i</code>/<code>--identity</code> or <code>-j</code>.</p>
 </dd>
 <dt>
 <code>-j</code> <var>PLUGIN</var>
@@ -405,6 +446,13 @@ age1pq167[... 1950 more characters ...]
 age1pq1e3[... 1950 more characters ...]
 
 $ age -R recipients.txt example.jpg &gt; example.jpg.age
+</code></pre>
+
+<p>Encrypt and decrypt a file using a passphrase read from a protected file:</p>
+
+<pre><code>$ age -P passphrase.txt secrets.txt &gt; secrets.txt.age
+
+$ age -d -P passphrase.txt secrets.txt.age &gt; secrets.txt
 </code></pre>
 
 <p>Encrypt and decrypt a file using a passphrase:</p>

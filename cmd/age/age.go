@@ -30,8 +30,9 @@ import (
 
 const usage = `Usage:
     age [--encrypt] (-r RECIPIENT | -R PATH)... [--armor] [-o OUTPUT] [INPUT]
-    age [--encrypt] --passphrase [--armor] [-o OUTPUT] [INPUT]
+    age [--encrypt] (--passphrase | -P PATH) [--armor] [-o OUTPUT] [INPUT]
     age --decrypt [-i PATH]... [-o OUTPUT] [INPUT]
+    age --decrypt -P PATH [-o OUTPUT] [INPUT]
 
 Options:
     -e, --encrypt               Encrypt the input to the output. Default if omitted.
@@ -39,6 +40,7 @@ Options:
     -o, --output OUTPUT         Write the result to the file at path OUTPUT.
     -a, --armor                 Encrypt to a PEM encoded format.
     -p, --passphrase            Encrypt with a passphrase.
+    -P, --passphrase-file PATH  Read the passphrase from the file at PATH.
     -r, --recipient RECIPIENT   Encrypt to the specified RECIPIENT. Can be repeated.
     -R, --recipients-file PATH  Encrypt to recipients listed at PATH. Can be repeated.
     -i, --identity PATH         Use the identity file at PATH. Can be repeated.
@@ -59,6 +61,12 @@ one per line, or an SSH key. Empty lines and lines starting with "#" are
 ignored as comments. Passphrase encrypted age files can be used as
 identity files. Multiple key files can be provided, and any unused ones
 will be ignored. "-" may be used to read identities from standard input.
+
+The passphrase can be read from a protected file with -P/--passphrase-file
+instead of being requested interactively. The file contents are used as a
+single passphrase: one trailing line terminator is removed, and all other
+whitespace is preserved. "-" may be used to read the passphrase from standard
+input, which can't then be used for any other purpose.
 
 When --encrypt is specified explicitly, -i can also be used to encrypt to an
 identity file symmetrically, instead or in addition to normal recipients.
@@ -116,6 +124,7 @@ func main() {
 		outFlag                          string
 		decryptFlag, encryptFlag         bool
 		passFlag, versionFlag, armorFlag bool
+		passphraseFile                   passphraseFileFlag
 		recipientFlags                   multiFlag
 		recipientsFileFlags              multiFlag
 		identityFlags                    identityFlags
@@ -128,6 +137,8 @@ func main() {
 	flag.BoolVar(&encryptFlag, "encrypt", false, "encrypt the input")
 	flag.BoolVar(&passFlag, "p", false, "use a passphrase")
 	flag.BoolVar(&passFlag, "passphrase", false, "use a passphrase")
+	flag.Var(&passphraseFile, "P", "read the passphrase from `FILE`")
+	flag.Var(&passphraseFile, "passphrase-file", "read the passphrase from `FILE`")
 	flag.StringVar(&outFlag, "o", "", "output to `FILE` (default stdout)")
 	flag.StringVar(&outFlag, "output", "", "output to `FILE` (default stdout)")
 	flag.BoolVar(&armorFlag, "a", false, "generate an armored file")
@@ -199,23 +210,27 @@ func main() {
 			errorWithHint("-R/--recipients-file can't be used with -d/--decrypt",
 				"did you mean to use -i/--identity to specify a private key?")
 		}
+		if passphraseFile.set && len(identityFlags) > 0 {
+			errorWithHint("-P/--passphrase-file can't be combined with -i/--identity and -j",
+				"-P/--passphrase-file selects the passphrase for a passphrase-encrypted file, remove it to decrypt with identities")
+		}
 	default: // encrypt
 		if len(identityFlags) > 0 && !encryptFlag {
 			errorWithHint("-i/--identity and -j can't be used in encryption mode unless symmetric encryption is explicitly selected with -e/--encrypt",
 				"did you forget to specify -d/--decrypt?")
 		}
-		if len(recipientFlags)+len(recipientsFileFlags)+len(identityFlags) == 0 && !passFlag {
+		if len(recipientFlags)+len(recipientsFileFlags)+len(identityFlags) == 0 && !passFlag && !passphraseFile.set {
 			errorWithHint("missing recipients",
-				"did you forget to specify -r/--recipient, -R/--recipients-file or -p/--passphrase?")
+				"did you forget to specify -r/--recipient, -R/--recipients-file, -p/--passphrase or -P/--passphrase-file?")
 		}
-		if len(recipientFlags) > 0 && passFlag {
-			errorf("-p/--passphrase can't be combined with -r/--recipient")
+		if len(recipientFlags) > 0 && (passFlag || passphraseFile.set) {
+			errorf("-p/--passphrase and -P/--passphrase-file can't be combined with -r/--recipient")
 		}
-		if len(recipientsFileFlags) > 0 && passFlag {
-			errorf("-p/--passphrase can't be combined with -R/--recipients-file")
+		if len(recipientsFileFlags) > 0 && (passFlag || passphraseFile.set) {
+			errorf("-p/--passphrase and -P/--passphrase-file can't be combined with -R/--recipients-file")
 		}
-		if len(identityFlags) > 0 && passFlag {
-			errorf("-p/--passphrase can't be combined with -i/--identity and -j")
+		if len(identityFlags) > 0 && (passFlag || passphraseFile.set) {
+			errorf("-p/--passphrase and -P/--passphrase-file can't be combined with -i/--identity and -j")
 		}
 	}
 
@@ -229,7 +244,27 @@ func main() {
 		}
 	}, "identity file")
 
+	// Set up the passphrase source before opening the input or output, so that
+	// an unreadable, empty, or otherwise invalid passphrase file fails before
+	// any consumable encrypted output is produced.
+	if passphraseFile.set {
+		// The passphrase source and the data stream must not compete for
+		// standard input: each has exactly one owner. Refuse to run rather than
+		// silently splitting stdin between the two.
+		if passphraseFile.value == "-" && (flag.Arg(0) == "" || flag.Arg(0) == "-") {
+			errorf("passphrase and input can't both be read from standard input")
+		}
+		pass, err := readPassphraseFile(passphraseFile.value)
+		if err != nil {
+			errorf("%v", err)
+		}
+		passphraseSource, passphraseFromFile = pass, true
+	}
+
 	var inUseFiles []string
+	if passphraseFile.set && passphraseFile.value != "-" {
+		inUseFiles = append(inUseFiles, absPath(passphraseFile.value))
+	}
 	for _, i := range identityFlags {
 		if i.Type != "i" {
 			continue
@@ -323,7 +358,7 @@ func main() {
 		decryptPass(in, out)
 	case decryptFlag:
 		decryptNotPass(identityFlags, in, out)
-	case passFlag:
+	case passFlag || passphraseFile.set:
 		encryptPass(in, out, armorFlag)
 	default:
 		encryptNotPass(recipientFlags, recipientsFileFlags, identityFlags, in, out, armorFlag)
@@ -331,6 +366,11 @@ func main() {
 }
 
 func passphrasePromptForEncryption() (string, error) {
+	if p, ok := requestedPassphrase(); ok {
+		// Don't offer to autogenerate or confirm a passphrase that came from
+		// a file: it is used exactly as provided.
+		return p, nil
+	}
 	pass, err := term.ReadSecret("Enter passphrase (leave empty to autogenerate a secure one):")
 	if err != nil {
 		return "", fmt.Errorf("could not read passphrase: %v", err)
@@ -534,6 +574,9 @@ func decrypt(identities []age.Identity, in io.Reader, out io.Writer) {
 var lazyScryptIdentity = &LazyScryptIdentity{passphrasePromptForDecryption}
 
 func passphrasePromptForDecryption() (string, error) {
+	if p, ok := requestedPassphrase(); ok {
+		return p, nil
+	}
 	pass, err := term.ReadSecret("Enter passphrase:")
 	if err != nil {
 		return "", fmt.Errorf("could not read passphrase: %v", err)

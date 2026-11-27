@@ -1,0 +1,106 @@
+# -P/--passphrase-file, for non-interactive passphrase encryption and
+# decryption. No pty is required by any of these.
+
+# encrypt and decrypt with a passphrase file
+age -P pass.txt -o test.age input
+! stderr .
+age -d -P pass.txt test.age
+cmp stdout input
+
+# the long form works too
+age --passphrase-file pass.txt -o test2.age input
+age -d --passphrase-file pass.txt test2.age
+cmp stdout input
+
+# trailing whitespace in the passphrase file is significant: "password \n"
+# does not decrypt a file encrypted with "password\n"
+age -P pass.txt -o test3.age input
+! age -d -P spacepass.txt test3.age
+stderr 'incorrect passphrase'
+
+# and the passphrase with the trailing space is its own passphrase
+age -P spacepass.txt -o test4.age input
+age -d -P spacepass.txt test4.age
+cmp stdout input
+
+# a carriage return before the line terminator is part of the line terminator
+age -P crlfpass.txt -o test5.age input
+age -d -P pass.txt test5.age
+cmp stdout input
+
+# the passphrase is never printed, even on error
+! age -d -P wrong.txt test3.age
+stderr 'incorrect passphrase'
+! stderr 'password'
+
+# an empty passphrase file fails before any output is produced
+! age -P empty.txt -o fail.age input
+stderr 'passphrase is empty'
+! exists fail.age
+
+# an absent passphrase file fails before any output is produced
+! age -P missing.txt -o fail.age input
+stderr 'missing.txt'
+! exists fail.age
+
+# the passphrase file and the input can't both be standard input
+stdin pass.txt
+! age -P - -o fail.age
+stderr 'can''t both be read from standard input'
+! exists fail.age
+
+# but the passphrase can come from standard input if the input is a file
+stdin pass.txt
+age -P - -o test6.age input
+age -d -P pass.txt test6.age
+cmp stdout input
+
+# decrypting with the passphrase from standard input
+stdin pass.txt
+age -d -P - test6.age
+cmp stdout input
+
+# the passphrase source and the recipient flags are mutually exclusive
+! age -r age1xmwwc06ly3ee5rytxm9mflaz2u56jjj36s0mypdrwsvlul66mv4q47ryef -P pass.txt input
+! stdout .
+stderr 'can''t be combined'
+! age -r age1xmwwc06ly3ee5rytxm9mflaz2u56jjj36s0mypdrwsvlul66mv4q47ryef -P pass.txt -o fail.age input
+! exists fail.age
+
+# -p selects passphrase encryption; -P only selects where the passphrase comes
+# from, so they can be combined
+age -p -P pass.txt -o test7.age input
+age -d -P pass.txt test7.age
+cmp stdout input
+
+# -P can't be combined with identities in decryption mode
+! age -d -P pass.txt -i key.txt test.age
+stderr 'can''t be combined'
+! stdout .
+
+# the output can't overwrite the passphrase file
+cp pass.txt passcopy.txt
+! age -P passcopy.txt -o passcopy.txt input
+stderr 'input and output file are the same'
+cmp passcopy.txt pass.txt
+
+# a missing -P and a missing -r is still "missing recipients"
+! age -o fail.age input
+stderr 'missing recipients'
+! exists fail.age
+
+-- input --
+test contents
+-- pass.txt --
+password
+-- spacepass.txt --
+password 
+-- crlfpass.txt --
+password
+-- wrong.txt --
+wrongpassword
+-- empty.txt --
+-- key.txt --
+# created: 2021-02-02T13:09:43+01:00
+# public key: age1xmwwc06ly3ee5rytxm9mflaz2u56jjj36s0mypdrwsvlul66mv4q47ryef
+AGE-SECRET-KEY-1EGTZVFFV20835NWYV6270LXYVK2VKNX2MMDKWYKLMGR48UAWX40Q2P2LM0
