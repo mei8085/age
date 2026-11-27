@@ -72,6 +72,144 @@ func TestHeaderMarshalNoStanzas(t *testing.T) {
 	}
 }
 
+// TestMarshalLimits checks that the encoder enforces the same structural
+// limits as the parser, so that a header produced by this package can always be
+// read back by it. A rejected header must never leave partial output behind.
+func TestMarshalLimits(t *testing.T) {
+	mac := make([]byte, 32)
+
+	stanza := func(args, body int) *format.Stanza {
+		s := &format.Stanza{Type: "x", Body: make([]byte, body)}
+		for i := 0; i < args; i++ {
+			s.Args = append(s.Args, "a")
+		}
+		return s
+	}
+	header := func(recs ...*format.Stanza) *format.Header {
+		return &format.Header{MAC: mac, Recipients: recs}
+	}
+
+	t.Run("recipient stanzas", func(t *testing.T) {
+		atLimit := make([]*format.Stanza, 1024)
+		for i := range atLimit {
+			atLimit[i] = stanza(0, 0)
+		}
+		buf := &bytes.Buffer{}
+		if err := header(atLimit...).Marshal(buf); err != nil {
+			t.Fatalf("header with 1024 stanzas was rejected: %v", err)
+		}
+		overLimit := append(atLimit, stanza(0, 0))
+		buf.Reset()
+		err := header(overLimit...).Marshal(buf)
+		if err == nil || !strings.Contains(err.Error(), "recipient stanzas") {
+			t.Fatalf("unexpected 1025-stanza result: %v", err)
+		}
+		if buf.Len() != 0 {
+			t.Errorf("Marshal wrote %d bytes despite the error", buf.Len())
+		}
+	})
+
+	t.Run("stanza arguments", func(t *testing.T) {
+		// The parser counts the type as one of the maxStanzaArgs tokens, so a
+		// stanza may carry at most 127 explicit arguments.
+		buf := &bytes.Buffer{}
+		if err := header(stanza(127, 0)).Marshal(buf); err != nil {
+			t.Fatalf("stanza with 127 arguments was rejected: %v", err)
+		}
+		buf.Reset()
+		err := header(stanza(128, 0)).Marshal(buf)
+		if err == nil || !strings.Contains(err.Error(), "arguments") {
+			t.Fatalf("unexpected 128-argument result: %v", err)
+		}
+		if buf.Len() != 0 {
+			t.Errorf("Marshal wrote %d bytes despite the error", buf.Len())
+		}
+	})
+
+	t.Run("header size", func(t *testing.T) {
+		// A body large enough to push the rendered header past 2 MiB.
+		buf := &bytes.Buffer{}
+		err := header(stanza(0, 2<<20)).Marshal(buf)
+		if err == nil || !strings.Contains(err.Error(), "header exceeds 2 MiB") {
+			t.Fatalf("unexpected oversized-header result: %v", err)
+		}
+		if buf.Len() != 0 {
+			t.Errorf("Marshal wrote %d bytes despite the error", buf.Len())
+		}
+		var parseError *format.ParseError
+		if !errors.As(err, &parseError) {
+			t.Errorf("oversized-header error is not a ParseError: %T", err)
+		}
+	})
+
+	t.Run("MAC length", func(t *testing.T) {
+		// Parse only accepts a 32-byte MAC, so Marshal must reject other lengths
+		// rather than emit a header that cannot be read back.
+		for _, macLen := range []int{0, 16, 31, 33, 64} {
+			buf := &bytes.Buffer{}
+			err := (&format.Header{
+				MAC:        make([]byte, macLen),
+				Recipients: []*format.Stanza{{Type: "x"}},
+			}).Marshal(buf)
+			if err == nil || !strings.Contains(err.Error(), "MAC length") {
+				t.Fatalf("MAC of %d bytes: unexpected result %v", macLen, err)
+			}
+			if buf.Len() != 0 {
+				t.Errorf("MAC of %d bytes: Marshal wrote %d bytes despite the error", macLen, buf.Len())
+			}
+		}
+		// A 32-byte MAC is accepted and round-trips through Parse.
+		buf := &bytes.Buffer{}
+		if err := header(stanza(0, 0)).Marshal(buf); err != nil {
+			t.Fatalf("header with a 32-byte MAC was rejected: %v", err)
+		}
+		if _, _, err := format.Parse(bytes.NewReader(buf.Bytes())); err != nil {
+			t.Fatalf("generated header failed to parse: %v", err)
+		}
+	})
+}
+
+// TestMarshalParseConvergence sweeps header sizes across the 2 MiB boundary and
+// asserts that every header Marshal accepts is also accepted by Parse, and that
+// the parsed header re-encodes byte-for-byte.
+func TestMarshalParseConvergence(t *testing.T) {
+	const maxHeaderBytes = 2 << 20
+	mac := make([]byte, 32)
+
+	// A ~1.5 MiB body renders close to the 2 MiB header limit once base64
+	// encoded together with the intro, stanza framing and closing line.
+	start := maxHeaderBytes * 3 / 4
+	for bodyLen := start - 4; bodyLen <= start+256; bodyLen++ {
+		h := &format.Header{
+			MAC:        mac,
+			Recipients: []*format.Stanza{{Type: "x", Body: make([]byte, bodyLen)}},
+		}
+		buf := &bytes.Buffer{}
+		if err := h.Marshal(buf); err != nil {
+			continue // Marshal is allowed to reject oversized headers.
+		}
+		if buf.Len() > maxHeaderBytes {
+			t.Fatalf("Marshal emitted a %d-byte header, over the %d limit", buf.Len(), maxHeaderBytes)
+		}
+		parsed, payload, err := format.Parse(bytes.NewReader(buf.Bytes()))
+		if err != nil {
+			t.Fatalf("Marshal accepted a header that Parse rejects at bodyLen=%d: %v", bodyLen, err)
+		}
+		roundTrip := &bytes.Buffer{}
+		if err := parsed.Marshal(roundTrip); err != nil {
+			t.Fatalf("re-marshal failed: %v", err)
+		}
+		rest, err := io.ReadAll(payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		roundTrip.Write(rest)
+		if !bytes.Equal(roundTrip.Bytes(), buf.Bytes()) {
+			t.Fatalf("round-trip mismatch at bodyLen=%d", bodyLen)
+		}
+	}
+}
+
 func TestParseLimits(t *testing.T) {
 	const (
 		intro          = "age-encryption.org/v1\n"
@@ -111,6 +249,28 @@ func TestParseLimits(t *testing.T) {
 		}
 		if strings.Count(err.Error(), "parsing age header") != 1 {
 			t.Errorf("oversized-intro error nests ParseError prefixes: %v", err)
+		}
+
+		// A header whose stanzas fit but whose closing line crosses the limit:
+		// the limit is reached while reading the footer, so the error must
+		// still surface as a single, non-nested ParseError.
+		bodyLine := strings.Repeat("a", format.ColumnsPerLine) + "\n"
+		nLines := (maxHeaderBytes-len(intro)-len("-> x\n")-len("\n")-len(footer))/len(bodyLine) + 1
+		footerOverflow := []byte(intro + "-> x\n")
+		footerOverflow = append(footerOverflow, bytes.Repeat([]byte(bodyLine), nLines)...)
+		footerOverflow = append(footerOverflow, []byte("\n"+footer)...)
+		if len(footerOverflow) <= maxHeaderBytes {
+			t.Fatalf("test setup did not exceed the limit: %d", len(footerOverflow))
+		}
+		_, _, err = format.Parse(bytes.NewReader(footerOverflow))
+		if err == nil || !strings.Contains(err.Error(), "header exceeds 2 MiB") {
+			t.Fatalf("unexpected footer-overflow error: %v", err)
+		}
+		if !errors.As(err, &parseError) {
+			t.Errorf("footer-overflow error is not a ParseError: %T", err)
+		}
+		if strings.Count(err.Error(), "parsing age header") != 1 {
+			t.Errorf("footer-overflow error nests ParseError prefixes: %v", err)
 		}
 	})
 
