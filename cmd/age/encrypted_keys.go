@@ -20,6 +20,13 @@ type LazyScryptIdentity struct {
 }
 
 var _ age.Identity = &LazyScryptIdentity{}
+var _ age.IdentityWithStanzaTypes = &LazyScryptIdentity{}
+
+// StanzaTypes implements [age.IdentityWithStanzaTypes], so that Decrypt can
+// skip it entirely for files without an scrypt recipient stanza.
+func (i *LazyScryptIdentity) StanzaTypes() []string {
+	return []string{"scrypt"}
+}
 
 func (i *LazyScryptIdentity) Unwrap(stanzas []*age.Stanza) (fileKey []byte, err error) {
 	for _, s := range stanzas {

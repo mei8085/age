@@ -452,6 +452,11 @@ const utf16MangledIntro = "\xff\xfe" + "a\x00g\x00e\x00-\x00e\x00n\x00c\x00r\x00
 
 type rejectScryptIdentity struct{}
 
+// StanzaTypes implements [age.IdentityWithStanzaTypes].
+func (rejectScryptIdentity) StanzaTypes() []string {
+	return []string{"scrypt"}
+}
+
 func (rejectScryptIdentity) Unwrap(stanzas []*age.Stanza) ([]byte, error) {
 	if len(stanzas) != 1 || stanzas[0].Type != "scrypt" {
 		return nil, age.ErrIncorrectIdentity

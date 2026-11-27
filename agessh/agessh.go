@@ -117,6 +117,11 @@ func (i *RSAIdentity) Unwrap(stanzas []*age.Stanza) ([]byte, error) {
 	return multiUnwrap(i.unwrap, stanzas)
 }
 
+// StanzaTypes implements [age.IdentityWithStanzaTypes].
+func (i *RSAIdentity) StanzaTypes() []string {
+	return []string{"ssh-rsa"}
+}
+
 func (i *RSAIdentity) unwrap(block *age.Stanza) ([]byte, error) {
 	if block.Type != "ssh-rsa" {
 		return nil, age.ErrIncorrectIdentity
@@ -305,6 +310,11 @@ func (i *Ed25519Identity) Recipient() *Ed25519Recipient {
 
 func (i *Ed25519Identity) Unwrap(stanzas []*age.Stanza) ([]byte, error) {
 	return multiUnwrap(i.unwrap, stanzas)
+}
+
+// StanzaTypes implements [age.IdentityWithStanzaTypes].
+func (i *Ed25519Identity) StanzaTypes() []string {
+	return []string{"ssh-ed25519"}
 }
 
 func (i *Ed25519Identity) unwrap(block *age.Stanza) ([]byte, error) {

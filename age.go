@@ -76,6 +76,30 @@ type Identity interface {
 // recipient stanzas match the identity.
 var ErrIncorrectIdentity = errors.New("incorrect identity for recipient block")
 
+// IdentityWithStanzaTypes can be optionally implemented by an [Identity] to
+// declare the recipient stanza types (such as "X25519") it can unwrap.
+//
+// If none of the recipient stanzas of a file are of one of the declared
+// types, [Decrypt] (and the other decryption entry points) will not invoke
+// [Identity.Unwrap] at all, and will behave as if it had returned an error
+// wrapping [ErrIncorrectIdentity]: the mismatch is recorded in
+// [NoIdentityMatchError.Errors] and the next identity is tried.
+//
+// This is useful for identities whose Unwrap method involves user
+// interaction, external processes, or expensive computation, as it avoids
+// invoking them (and re-attempting stanzas they can't handle) for files they
+// certainly can't decrypt.
+//
+// An identity must not implement this interface if its Unwrap method can
+// return an error not wrapping [ErrIncorrectIdentity] for a file with no
+// matching stanza types, as that fatal error would be skipped.
+type IdentityWithStanzaTypes interface {
+	Identity
+	// StanzaTypes returns the recipient stanza types the identity can
+	// unwrap. If it returns an empty slice, the identity is never invoked.
+	StanzaTypes() []string
+}
+
 // A Recipient is passed to [Encrypt] to wrap an opaque file key to one or more
 // recipient stanza(s). It can be for example a public key like [HybridRecipient],
 // a plugin, or a custom implementation.
@@ -242,6 +266,8 @@ func (e *NoIdentityMatchError) Unwrap() []error {
 // Decrypt decrypts a file encrypted to one or more identities.
 // All identities will be tried until one successfully decrypts the file.
 // Native, non-interactive identities are tried before any other identities.
+// Identities that implement [IdentityWithStanzaTypes] are not invoked at all
+// if the file has no recipient stanza of one of the types they declare.
 //
 // Decrypt returns a Reader reading the decrypted plaintext of the age file read
 // from src. If no identity matches the encrypted file, the returned error will
@@ -268,6 +294,8 @@ func Decrypt(src io.Reader, identities ...Identity) (io.Reader, error) {
 // DecryptReaderAt decrypts a file encrypted to one or more identities.
 // All identities will be tried until one successfully decrypts the file.
 // Native, non-interactive identities are tried before any other identities.
+// Identities that implement [IdentityWithStanzaTypes] are not invoked at all
+// if the file has no recipient stanza of one of the types they declare.
 //
 // DecryptReaderAt takes an underlying [io.ReaderAt] and its total encrypted
 // size, and returns a ReaderAt of the decrypted plaintext and the plaintext
@@ -321,35 +349,42 @@ func decryptHdr(hdr *format.Header, identities ...Identity) ([]byte, error) {
 	if len(identities) == 0 {
 		return nil, errors.New("no identities specified")
 	}
-	// Don't sort the caller's slice in place.
-	identities = slices.Clone(identities)
-	slices.SortStableFunc(identities, func(a, b Identity) int {
-		var aIsNative, bIsNative bool
-		switch a.(type) {
-		case *X25519Identity, *HybridIdentity, *ScryptIdentity:
-			aIsNative = true
+	// Try native, non-interactive identities before any other identity, which
+	// might involve user interaction, external processes, or expensive
+	// computation. This is a stable partition into a fresh slice (rather than
+	// a sort of the caller's slice), so it preserves the relative order
+	// within each group and doesn't modify the caller's slice.
+	ordered := make([]Identity, 0, len(identities))
+	var nonNative []Identity
+	for _, id := range identities {
+		if isNativeIdentity(id) {
+			ordered = append(ordered, id)
+		} else {
+			nonNative = append(nonNative, id)
 		}
-		switch b.(type) {
-		case *X25519Identity, *HybridIdentity, *ScryptIdentity:
-			bIsNative = true
-		}
-		if aIsNative && !bIsNative {
-			return -1
-		}
-		if !aIsNative && bIsNative {
-			return 1
-		}
-		return 0
-	})
+	}
+	ordered = append(ordered, nonNative...)
 
-	stanzas := make([]*Stanza, 0, len(hdr.Recipients))
 	errNoMatch := &NoIdentityMatchError{}
+	stanzaTypes := make(map[string]bool, len(hdr.Recipients))
+	stanzas := make([]*Stanza, 0, len(hdr.Recipients))
 	for _, s := range hdr.Recipients {
 		errNoMatch.StanzaTypes = append(errNoMatch.StanzaTypes, s.Type)
+		stanzaTypes[s.Type] = true
 		stanzas = append(stanzas, (*Stanza)(s))
 	}
 	var fileKey []byte
-	for _, id := range identities {
+	for _, id := range ordered {
+		if id, ok := id.(IdentityWithStanzaTypes); ok && !anyStanzaType(stanzaTypes, id.StanzaTypes()) {
+			// The identity declared the recipient stanza types it can
+			// unwrap, and none of them are present in this file, so Unwrap
+			// would return an error wrapping ErrIncorrectIdentity. Record
+			// that mismatch without invoking a potentially interactive or
+			// expensive Unwrap (which would re-attempt stanzas it can't
+			// handle).
+			errNoMatch.Errors = append(errNoMatch.Errors, ErrIncorrectIdentity)
+			continue
+		}
 		var err error
 		fileKey, err = id.Unwrap(stanzas)
 		if errors.Is(err, ErrIncorrectIdentity) {
@@ -373,6 +408,27 @@ func decryptHdr(hdr *format.Header, identities ...Identity) ([]byte, error) {
 	}
 
 	return fileKey, nil
+}
+
+// isNativeIdentity reports whether id is one of the native, non-interactive
+// identity implementations of this package.
+func isNativeIdentity(id Identity) bool {
+	switch id.(type) {
+	case *X25519Identity, *HybridIdentity, *ScryptIdentity:
+		return true
+	}
+	return false
+}
+
+// anyStanzaType reports whether any of the types is present in the file's
+// recipient stanza types.
+func anyStanzaType(present map[string]bool, types []string) bool {
+	for _, t := range types {
+		if present[t] {
+			return true
+		}
+	}
+	return false
 }
 
 // multiUnwrap is a helper that implements Identity.Unwrap in terms of a

@@ -114,6 +114,7 @@ type X25519Identity struct {
 }
 
 var _ Identity = &X25519Identity{}
+var _ IdentityWithStanzaTypes = &X25519Identity{}
 
 // newX25519IdentityFromScalar returns a new X25519Identity from a raw Curve25519 scalar.
 func newX25519IdentityFromScalar(secretKey []byte) (*X25519Identity, error) {
@@ -156,6 +157,11 @@ func ParseX25519Identity(s string) (*X25519Identity, error) {
 
 func (i *X25519Identity) Unwrap(stanzas []*Stanza) ([]byte, error) {
 	return multiUnwrap(i.unwrap, stanzas)
+}
+
+// StanzaTypes implements [IdentityWithStanzaTypes].
+func (i *X25519Identity) StanzaTypes() []string {
+	return []string{"X25519"}
 }
 
 func (i *X25519Identity) unwrap(block *Stanza) ([]byte, error) {

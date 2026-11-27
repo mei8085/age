@@ -100,6 +100,7 @@ type HybridIdentity struct {
 }
 
 var _ Identity = &HybridIdentity{}
+var _ IdentityWithStanzaTypes = &HybridIdentity{}
 
 // newHybridIdentity returns a new [HybridIdentity] from a raw HPKE private key.
 func newHybridIdentity(secretKey []byte) (*HybridIdentity, error) {
@@ -138,6 +139,11 @@ func ParseHybridIdentity(s string) (*HybridIdentity, error) {
 
 func (i *HybridIdentity) Unwrap(stanzas []*Stanza) ([]byte, error) {
 	return multiUnwrap(i.unwrap, stanzas)
+}
+
+// StanzaTypes implements [IdentityWithStanzaTypes].
+func (i *HybridIdentity) StanzaTypes() []string {
+	return []string{"mlkem768x25519"}
 }
 
 func (i *HybridIdentity) unwrap(block *Stanza) ([]byte, error) {

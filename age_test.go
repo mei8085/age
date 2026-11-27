@@ -575,6 +575,159 @@ func (s stanzaTypeRecipient) Wrap(fileKey []byte) ([]*age.Stanza, error) {
 	return []*age.Stanza{{Type: string(s)}}, nil
 }
 
+// stanzaTypesIdentity is an identity that declares the recipient stanza types
+// it can unwrap via age.IdentityWithStanzaTypes, and records Unwrap calls.
+type stanzaTypesIdentity struct {
+	types   []string
+	called  bool
+	fileKey []byte
+	err     error
+}
+
+func (i *stanzaTypesIdentity) StanzaTypes() []string {
+	return i.types
+}
+
+func (i *stanzaTypesIdentity) Unwrap(stanzas []*age.Stanza) ([]byte, error) {
+	i.called = true
+	return i.fileKey, i.err
+}
+
+// delegateIdentity wraps an identity to make it non-native, so that it's
+// tried in caller order among the other non-native identities.
+type delegateIdentity struct {
+	id age.Identity
+}
+
+func (d *delegateIdentity) Unwrap(stanzas []*age.Stanza) ([]byte, error) {
+	return d.id.Unwrap(stanzas)
+}
+
+func encryptTo(t *testing.T, recipients ...age.Recipient) []byte {
+	t.Helper()
+	buf := &bytes.Buffer{}
+	w, err := age.Encrypt(buf, recipients...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.WriteString(w, helloWorld); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+func TestDecryptSkipsIdentityWithoutMatchingStanzaTypes(t *testing.T) {
+	correct, err := age.GenerateX25519Identity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	encrypted := encryptTo(t, correct.Recipient())
+
+	// An identity that declares stanza types not present in the file must
+	// not be invoked at all, and must not prevent a later identity from
+	// decrypting the file. (The delegate is non-native, so the skipped
+	// identity would be reached first if it weren't skipped.)
+	skipped := &stanzaTypesIdentity{types: []string{"other"}, err: age.ErrIncorrectIdentity}
+	r, err := age.Decrypt(bytes.NewReader(encrypted), skipped, &delegateIdentity{correct})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.ReadAll(r); err != nil {
+		t.Fatal(err)
+	}
+	if skipped.called {
+		t.Error("Unwrap called on identity with no matching stanza types")
+	}
+
+	// If it's the only identity, the mismatch is still reported, with a
+	// reason that wraps ErrIncorrectIdentity.
+	_, err = age.Decrypt(bytes.NewReader(encrypted), skipped)
+	var noMatch *age.NoIdentityMatchError
+	if !errors.As(err, &noMatch) {
+		t.Fatalf("expected NoIdentityMatchError, got %T: %v", err, err)
+	}
+	if !errors.Is(err, age.ErrIncorrectIdentity) {
+		t.Errorf("expected error to wrap ErrIncorrectIdentity, got %v", err)
+	}
+	if len(noMatch.Errors) != 1 || !errors.Is(noMatch.Errors[0], age.ErrIncorrectIdentity) {
+		t.Errorf("expected one ErrIncorrectIdentity mismatch reason, got %v", noMatch.Errors)
+	}
+}
+
+func TestDecryptInvokesIdentityWithMatchingStanzaTypes(t *testing.T) {
+	encrypted := encryptTo(t, stanzaTypeRecipient("other"))
+
+	id := &stanzaTypesIdentity{types: []string{"other"}, err: age.ErrIncorrectIdentity}
+	_, err := age.Decrypt(bytes.NewReader(encrypted), id)
+	if !errors.Is(err, age.ErrIncorrectIdentity) {
+		t.Fatalf("expected ErrIncorrectIdentity, got %v", err)
+	}
+	if !id.called {
+		t.Error("Unwrap not called on identity with matching stanza types")
+	}
+}
+
+func TestDecryptFatalErrorNotMasked(t *testing.T) {
+	correct, err := age.GenerateX25519Identity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	encrypted := encryptTo(t, correct.Recipient(), stanzaTypeRecipient("other"))
+
+	// A fatal error from an invoked identity must abort the decryption, and
+	// must not be masked by the presence of another identity that could
+	// decrypt the file.
+	fatal := &stanzaTypesIdentity{types: []string{"other"}, err: errors.New("fatal error")}
+	if _, err := age.Decrypt(bytes.NewReader(encrypted), fatal, &delegateIdentity{correct}); !errors.Is(err, fatal.err) {
+		t.Errorf("expected fatal error, got %v", err)
+	}
+
+	// If another identity decrypts the file first, the fatal identity is
+	// never invoked.
+	fatal = &stanzaTypesIdentity{types: []string{"other"}, err: errors.New("fatal error")}
+	if _, err := age.Decrypt(bytes.NewReader(encrypted), &delegateIdentity{correct}, fatal); err != nil {
+		t.Errorf("expected successful decryption, got %v", err)
+	}
+	if fatal.called {
+		t.Error("Unwrap called on identity after successful decryption")
+	}
+}
+
+func TestDecryptNativeIdentitiesDeclaredTypes(t *testing.T) {
+	// Native identities declare their stanza types, so they are skipped
+	// (without changing the reported mismatch reasons) for files they can't
+	// match. Decryption through another identity must still succeed.
+	x, err := age.GenerateX25519Identity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, err := age.GenerateHybridIdentity()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	hybridFile := encryptTo(t, h.Recipient())
+	r, err := age.Decrypt(bytes.NewReader(hybridFile), x, h)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.ReadAll(r); err != nil {
+		t.Fatal(err)
+	}
+
+	x25519File := encryptTo(t, x.Recipient())
+	r, err = age.Decrypt(bytes.NewReader(x25519File), h, x)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.ReadAll(r); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestNoIdentityMatchErrorStanzaTypes(t *testing.T) {
 	a, err := age.GenerateX25519Identity()
 	if err != nil {

@@ -66,6 +66,12 @@ func NewEncryptedSSHIdentity(pubKey ssh.PublicKey, pemBytes []byte, passphrase f
 }
 
 var _ age.Identity = &EncryptedSSHIdentity{}
+var _ age.IdentityWithStanzaTypes = &EncryptedSSHIdentity{}
+
+// StanzaTypes implements [age.IdentityWithStanzaTypes].
+func (i *EncryptedSSHIdentity) StanzaTypes() []string {
+	return []string{i.pubKey.Type()}
+}
 
 func (i *EncryptedSSHIdentity) Recipient() age.Recipient {
 	return i.recipient
