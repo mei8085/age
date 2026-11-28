@@ -204,22 +204,27 @@ func (w *EncryptWriter) Write(p []byte) (n int, err error) {
 		return 0, nil
 	}
 
-	total := len(p)
+	// n tracks the plaintext bytes genuinely consumed from p. A byte is
+	// consumed as soon as it is copied into the internal buffer: the caller
+	// never has to supply it again. On an I/O failure the bytes still in p are
+	// the only unconsumed ones, so the returned count has a real consumption
+	// basis instead of claiming either zero or the whole input.
 	for len(p) > 0 {
-		n := min(len(p), ChunkSize-w.buf.Len())
-		w.buf.Write(p[:n])
-		p = p[n:]
+		m := min(len(p), ChunkSize-w.buf.Len())
+		w.buf.Write(p[:m])
+		p = p[m:]
+		n += m
 
 		// Only flush if there's a full chunk with bytes still to write, or we
 		// can't know if this is the last chunk yet.
 		if w.buf.Len() == ChunkSize && len(p) > 0 {
 			if err := w.flushChunk(notLastChunk); err != nil {
 				w.err = err
-				return 0, err
+				return n, err
 			}
 		}
 	}
-	return total, nil
+	return n, nil
 }
 
 // Close flushes the last chunk. It does not close the underlying Writer.
@@ -252,10 +257,24 @@ func (w *EncryptWriter) flushChunk(last bool) error {
 	}
 	w.buf.Grow(chacha20poly1305.Overhead)
 	ciphertext := w.a.Seal(w.buf.Bytes()[:0], w.nonce[:], w.buf.Bytes(), nil)
-	_, err := w.dst.Write(ciphertext)
+	n, err := w.dst.Write(ciphertext)
+	// The nonce advances for every sealed chunk, even if the write failed, so
+	// the encryption state never reuses a nonce nor drifts out of sync with
+	// the authenticated chunk sequence. The buffer is dropped as well: on
+	// failure the stream is terminal, and the partial plaintext must not be
+	// re-encrypted or delivered as part of a later, seemingly successful write.
 	incNonce(&w.nonce)
 	w.buf.Reset()
-	return err
+	if err != nil {
+		return err
+	}
+	// A well-behaved io.Writer returns a short write together with an error,
+	// but treat a silent short write as a failure so the output can't silently
+	// diverge into a truncated, undecryptable file.
+	if n != len(ciphertext) {
+		return io.ErrShortWrite
+	}
+	return nil
 }
 
 type EncryptReader struct {

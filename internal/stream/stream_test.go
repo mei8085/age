@@ -900,3 +900,224 @@ func TestDecryptReaderAtCorrupted(t *testing.T) {
 		t.Error("corrupted first read: expected error, got nil")
 	}
 }
+
+// errOnChunkWriter accepts encrypted chunk writes until the failChunk-th one
+// (1-indexed), then fails every subsequent write with errSinkWrite.
+type errOnChunkWriter struct {
+	buf       bytes.Buffer
+	chunks    int
+	failChunk int
+}
+
+var errSinkWrite = errors.New("sink write failure")
+
+func (w *errOnChunkWriter) Write(p []byte) (int, error) {
+	// Each flushChunk produces exactly one encrypted chunk write.
+	w.chunks++
+	if w.chunks >= w.failChunk {
+		return 0, errSinkWrite
+	}
+	return w.buf.Write(p)
+}
+
+// TestEncryptWriterWriteFailure makes the underlying writer fail while a full
+// plaintext chunk is being flushed. The returned byte count must reflect the
+// plaintext that was actually consumed, and the stream must then be in a
+// definite terminal state instead of handing out a partial success later.
+func TestEncryptWriterWriteFailure(t *testing.T) {
+	key := make([]byte, chacha20poly1305.KeySize)
+	rand.Read(key)
+
+	sink := &errOnChunkWriter{failChunk: 3}
+	w, err := stream.NewEncryptWriter(key, sink)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// A single Write spanning more than three chunks: the first two chunks are
+	// flushed successfully, the third flush hits the failing sink.
+	plaintext := make([]byte, 3*cs+1)
+	rand.Read(plaintext)
+	n, err := w.Write(plaintext)
+	if !errors.Is(err, errSinkWrite) {
+		t.Fatalf("Write error = %v, want %v", err, errSinkWrite)
+	}
+
+	// Three full chunks were copied into the writer before the failing flush,
+	// so those bytes are genuinely consumed; the trailing byte never left the
+	// caller and must not be claimed.
+	if n != 3*cs {
+		t.Errorf("Write returned n=%d, want %d (the bytes consumed before the I/O failure)", n, 3*cs)
+	}
+
+	// The stream is terminated: every subsequent call reports the failure, and
+	// nothing written before the error is repackaged as a successful delivery.
+	if _, err := w.Write(make([]byte, 10)); !errors.Is(err, errSinkWrite) {
+		t.Errorf("Write after failure error = %v, want %v", err, errSinkWrite)
+	}
+	if err := w.Close(); !errors.Is(err, errSinkWrite) {
+		t.Errorf("Close after failure error = %v, want %v", err, errSinkWrite)
+	}
+	if _, err := w.Write(make([]byte, 10)); !errors.Is(err, errSinkWrite) {
+		t.Errorf("Write after Close error = %v, want %v", err, errSinkWrite)
+	}
+}
+
+// TestEncryptWriterWriteFailureAcrossCalls checks the accounting when the
+// failing flush is reached across separate Write calls: bytes accepted by an
+// earlier call stay accepted, and the call that triggers the failed flush only
+// claims the bytes it actually consumed.
+func TestEncryptWriterWriteFailureAcrossCalls(t *testing.T) {
+	key := make([]byte, chacha20poly1305.KeySize)
+	rand.Read(key)
+
+	sink := &errOnChunkWriter{failChunk: 2}
+	w, err := stream.NewEncryptWriter(key, sink)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	first := make([]byte, cs)
+	rand.Read(first)
+	if n, err := w.Write(first); err != nil || n != cs {
+		t.Fatalf("first Write = (%d, %v), want (%d, nil)", n, err, cs)
+	}
+
+	// This call fills the second chunk and flushes it into the failing sink.
+	// The full chunk's bytes were copied into the writer (and thus genuinely
+	// consumed) before the failed flush; the trailing 50 bytes never left the
+	// caller's slice and must not be counted.
+	second := make([]byte, cs+50)
+	rand.Read(second)
+	n, err := w.Write(second)
+	if !errors.Is(err, errSinkWrite) {
+		t.Fatalf("second Write error = %v, want %v", err, errSinkWrite)
+	}
+	if n != cs {
+		t.Errorf("second Write returned n=%d, want %d", n, cs)
+	}
+
+	if err := w.Close(); !errors.Is(err, errSinkWrite) {
+		t.Errorf("Close error = %v, want %v", err, errSinkWrite)
+	}
+}
+
+// shortWriteWriter silently accepts fewer bytes than requested without an
+// error, which is a violation of the io.Writer contract the encrypting writer
+// must not let through unnoticed.
+type shortWriteWriter struct {
+	buf       bytes.Buffer
+	failAfter int
+}
+
+func (w *shortWriteWriter) Write(p []byte) (int, error) {
+	if w.failAfter == 0 {
+		// Drop the last byte of every write.
+		if len(p) == 0 {
+			return 0, nil
+		}
+		n, err := w.buf.Write(p[:len(p)-1])
+		return n, err
+	}
+	w.failAfter--
+	return w.buf.Write(p)
+}
+
+// TestEncryptWriterShortWrite ensures an underlying writer that returns a
+// short write without an error is surfaced as a failure rather than producing
+// a truncated, undecryptable file behind a successful-looking return.
+func TestEncryptWriterShortWrite(t *testing.T) {
+	key := make([]byte, chacha20poly1305.KeySize)
+	rand.Read(key)
+
+	sink := &shortWriteWriter{}
+	w, err := stream.NewEncryptWriter(key, sink)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := w.Write(make([]byte, cs+1)); err == nil {
+		t.Error("Write with short underlying write: expected error, got nil")
+	}
+	if err := w.Close(); err == nil {
+		t.Error("Close after short write: expected error, got nil")
+	}
+
+	// The partial output must not authenticate as a complete file.
+	r, err := stream.NewDecryptReader(key, bytes.NewReader(sink.buf.Bytes()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.ReadAll(r); err == nil {
+		t.Error("partial output unexpectedly decrypted as a complete file")
+	}
+}
+
+// TestEncryptWriterCloseFailure verifies that a failure while flushing the
+// final chunk terminates the stream with consistent ending semantics: the
+// failed last chunk is not reported as a successful close.
+func TestEncryptWriterCloseFailure(t *testing.T) {
+	key := make([]byte, chacha20poly1305.KeySize)
+	rand.Read(key)
+
+	sink := &errOnChunkWriter{failChunk: 2}
+	w, err := stream.NewEncryptWriter(key, sink)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if n, err := w.Write(make([]byte, cs+10)); err != nil || n != cs+10 {
+		t.Fatalf("Write = (%d, %v), want (%d, nil)", n, err, cs+10)
+	}
+	if err := w.Close(); !errors.Is(err, errSinkWrite) {
+		t.Errorf("Close error = %v, want %v", err, errSinkWrite)
+	}
+	// Repeated Close keeps reporting the failure rather than succeeding.
+	if err := w.Close(); !errors.Is(err, errSinkWrite) {
+		t.Errorf("second Close error = %v, want %v", err, errSinkWrite)
+	}
+
+	// The output contains only the non-final chunk and therefore can't be
+	// mistaken for a complete, properly-terminated encrypted file.
+	r, err := stream.NewDecryptReader(key, bytes.NewReader(sink.buf.Bytes()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.ReadAll(r); err == nil {
+		t.Error("output without a final chunk unexpectedly decrypted")
+	}
+}
+
+// TestEncryptWriterFailureKeepsChunkIdentity verifies that after a failed
+// flush, the chunks already on disk keep their original authenticated
+// identities: decrypting the prefix yields exactly the flushed chunks'
+// plaintext and then fails on truncation, rather than authenticating wrong
+// data.
+func TestEncryptWriterFailureKeepsChunkIdentity(t *testing.T) {
+	key := make([]byte, chacha20poly1305.KeySize)
+	rand.Read(key)
+
+	sink := &errOnChunkWriter{failChunk: 3}
+	w, err := stream.NewEncryptWriter(key, sink)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	plaintext := make([]byte, 3*cs+1)
+	rand.Read(plaintext)
+	if n, err := w.Write(plaintext); !errors.Is(err, errSinkWrite) || n != 3*cs {
+		t.Fatalf("Write = (%d, %v), want (%d, %v)", n, err, 3*cs, errSinkWrite)
+	}
+
+	r, err := stream.NewDecryptReader(key, bytes.NewReader(sink.buf.Bytes()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := io.ReadAll(r)
+	if err == nil {
+		t.Fatal("truncated prefix unexpectedly decrypted as complete file")
+	}
+	if !bytes.Equal(got, plaintext[:2*cs]) {
+		t.Error("authenticated prefix does not match the flushed plaintext chunks")
+	}
+}
